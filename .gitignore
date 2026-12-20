@@ -1,0 +1,9 @@
+/build/
+/dist/
+/.idea/
+/.vs/
+*.user
+*.pdb
+*.rgba
+*.nv12
+__pycache__/

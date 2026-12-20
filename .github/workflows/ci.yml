@@ -1,0 +1,213 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      version:
+        description: Plugin version parsed from CMakeLists.txt
+        value: ${{ jobs.build.outputs.version }}
+      artifact-name:
+        description: Name of the uploaded distribution artifact
+        value: ${{ jobs.build.outputs.artifact-name }}
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Build & Package (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      OBS_VERSION: '33.0.3'
+      OBS_ZIP_SHA256: '18a68c325adbda6f6082d5281021a8d1e35a6432842800618e8690b71925c107'
+      OBS_COMMIT: 'f2aa9ce69caa7239ef26660b5889de4f53d9880e'
+      INNO_TAG: 'is-6_7_4'
+      INNO_VERSION: '6.7.4'
+      INNO_EXE_SHA256: 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      artifact-name: ${{ steps.meta.outputs.artifact-name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read project metadata
+        id: meta
+        run: |
+          $cmake = Get-Content -LiteralPath 'CMakeLists.txt' -Raw
+          if ($cmake -notmatch 'project\(obs-rotaeno-gimbal VERSION (\d+\.\d+\.\d+) LANGUAGES CXX\)') {
+            throw 'Unable to parse version from CMakeLists.txt.'
+          }
+          $version = $Matches[1]
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "artifact-name=RotaGimbal-$version-dist" >> $env:GITHUB_OUTPUT
+
+      - name: Cache OBS SDK dependencies and Inno Setup
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-deps
+          key: win-x64-deps-obs-${{ env.OBS_VERSION }}-${{ env.OBS_COMMIT }}-inno-${{ env.INNO_VERSION }}-v1
+
+      - name: Prepare verified OBS runtime, headers, and Inno Setup
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'ci-deps'
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+
+          # 1. OBS Studio 33.0.3 runtime (extract only bin/64bit/obs.dll for import library generation)
+          $obsRoot = Join-Path $deps "obs-runtime-$env:OBS_VERSION"
+          $obsDll = Join-Path $obsRoot 'bin\64bit\obs.dll'
+          if (-not (Test-Path -LiteralPath $obsDll -PathType Leaf)) {
+            $zipPath = Join-Path $env:RUNNER_TEMP "OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+            $obsUrl = "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+            & curl.exe -fsSL --retry 3 --retry-delay 2 -o $zipPath $obsUrl
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download OBS Studio $env:OBS_VERSION." }
+            $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:OBS_ZIP_SHA256) {
+              throw "OBS zip SHA-256 mismatch: expected $env:OBS_ZIP_SHA256, got $actual."
+            }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $obsDll) | Out-Null
+            $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
+            try {
+              $entry = $zip.GetEntry('bin/64bit/obs.dll')
+              if (-not $entry) { throw 'bin/64bit/obs.dll not found in OBS archive.' }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $obsDll, $true)
+            } finally {
+              $zip.Dispose()
+            }
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+
+          # 2. OBS Studio 33.0.3 sparse headers (commit-verified)
+          $obsSource = Join-Path $deps "obs-source-$env:OBS_VERSION"
+          if (-not (Test-Path -LiteralPath (Join-Path $obsSource 'libobs\obs-module.h') -PathType Leaf)) {
+            if (Test-Path -LiteralPath $obsSource) { Remove-Item -LiteralPath $obsSource -Recurse -Force }
+            & git clone --filter=blob:none --sparse --depth 1 --branch $env:OBS_VERSION https://github.com/obsproject/obs-studio.git $obsSource
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to clone OBS headers.' }
+            & git -C $obsSource sparse-checkout set libobs deps/w32-pthreads
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to sparse-checkout OBS headers.' }
+          }
+          $head = (& git -C $obsSource rev-parse HEAD).Trim()
+          if ($head -ne $env:OBS_COMMIT) {
+            throw "OBS source commit mismatch: expected $env:OBS_COMMIT, got $head."
+          }
+
+          # 3. Inno Setup 6.7.4 (SHA-256 verified, user-scoped install for caching)
+          $innoDir = Join-Path $deps "inno-$env:INNO_VERSION"
+          $iscc = Join-Path $innoDir 'ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            $innoSetup = Join-Path $env:RUNNER_TEMP "innosetup-$env:INNO_VERSION.exe"
+            $innoUrl = "https://github.com/jrsoftware/issrc/releases/download/$env:INNO_TAG/innosetup-$env:INNO_VERSION.exe"
+            & curl.exe -fsSL --retry 3 --retry-delay 2 -o $innoSetup $innoUrl
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Inno Setup $env:INNO_VERSION." }
+            $actual = (Get-FileHash -LiteralPath $innoSetup -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $env:INNO_EXE_SHA256) {
+              throw "Inno Setup SHA-256 mismatch: expected $env:INNO_EXE_SHA256, got $actual."
+            }
+            $proc = Start-Process -FilePath $innoSetup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CURRENTUSER',"/DIR=`"$innoDir`"" -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+              throw "Inno Setup install failed (exit code $($proc.ExitCode))."
+            }
+            Remove-Item -LiteralPath $innoSetup -Force
+          }
+
+      - name: Build plugin and integration test binary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $deps = Join-Path $env:RUNNER_TEMP 'ci-deps'
+          & .\build.ps1 `
+            -ObsRoot (Join-Path $deps "obs-runtime-$env:OBS_VERSION") `
+            -ObsSource (Join-Path $deps "obs-source-$env:OBS_VERSION") `
+            -BuildTests
+          foreach ($built in @('build\plugins\obs-rotaeno-gimbal\obs-rotaeno-gimbal.dll', 'build\Release\rota-test.exe')) {
+            if (-not (Test-Path -LiteralPath $built -PathType Leaf)) {
+              throw "Expected build output missing: $built"
+            }
+          }
+
+      - name: Package installer, portable archive, source archive, and checksums
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path $env:RUNNER_TEMP "ci-deps\inno-$env:INNO_VERSION\ISCC.exe"
+          & .\tools\release.ps1 -Iscc $iscc
+
+      - name: Verify release packages and write summary
+        env:
+          BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Resolve-Path -LiteralPath 'dist'
+          $name = "RotaGimbal-$env:BUILD_VERSION"
+          $sumsFile = Join-Path $dist "$name-SHA256SUMS.txt"
+          $expectedFiles = @("$name-Win64-Setup.exe", "$name-Win64.zip", "$name-source.zip")
+
+          $lines = Get-Content -LiteralPath $sumsFile | Where-Object { $_.Trim() -ne '' }
+          if ($lines.Count -ne $expectedFiles.Count) {
+            throw "Unexpected entry count in SHA256SUMS.txt ($($lines.Count))."
+          }
+
+          $summary = @(
+            "### RotaGimbal $env:BUILD_VERSION (Windows x64)"
+            ''
+            '| Artifact | Size | SHA-256 |'
+            '| --- | ---: | --- |'
+          )
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed checksum line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $leaf = $Matches[2]
+            if ($leaf -notin $expectedFiles) { throw "Unexpected file in checksums: $leaf" }
+            $full = Join-Path $dist $leaf
+            $actualHash = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) { throw "SHA-256 mismatch for $leaf." }
+            $sizeKiB = [Math]::Round((Get-Item -LiteralPath $full).Length / 1KB, 1)
+            $summary += "| ``$leaf`` | $sizeKiB KiB | ``$actualHash`` |"
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $portable = [IO.Compression.ZipFile]::OpenRead((Join-Path $dist "$name-Win64.zip"))
+          try {
+            $entries = $portable.Entries.FullName | Sort-Object
+            $expectedEntries = @(
+              'LICENSE.txt'
+              'README.md'
+              'obs-rotaeno-gimbal/data/locale/en-US.ini'
+              'obs-rotaeno-gimbal/data/locale/zh-CN.ini'
+              'obs-rotaeno-gimbal/data/rota.effect'
+              'obs-rotaeno-gimbal/obs-rotaeno-gimbal.dll'
+            ) | Sort-Object
+            if ((Compare-Object $entries $expectedEntries).Count -ne 0) {
+              throw "Portable zip layout mismatch: $($entries -join ', ')"
+            }
+          } finally {
+            $portable.Dispose()
+          }
+
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.meta.outputs.artifact-name }}
+          path: dist/*
+          retention-days: 14
+          if-no-files-found: error

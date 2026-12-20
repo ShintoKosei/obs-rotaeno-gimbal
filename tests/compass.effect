@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Procedurally generated orientation target for testing without a tablet.
+// No game assets, captures, artwork or fonts are used by this test signal.
+uniform float4x4 ViewProj;
+uniform float phase;
+uniform float code;
+uniform float tile;
+
+struct Vtx {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+Vtx VS(Vtx v)
+{
+    Vtx o;
+    o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    o.uv = v.uv;
+    return o;
+}
+
+float stripe(float d, float w) { return 1.0 - smoothstep(w - 0.9, w + 0.9, abs(d)); }
+float glow(float d, float w) { return exp(-abs(d) / w); }
+float pulse(float2 p, float w) { return exp(-dot(p,p) / (w*w)); }
+float2 turn(float2 p, float a)
+{
+    float c = cos(a), s = sin(a);
+    return float2(c*p.x + s*p.y, c*p.y - s*p.x);
+}
+float hash2(float2 p)
+{
+    float3 h = frac(float3(p.xyx) * float3(0.1031,0.1030,0.0973));
+    h += dot(h, h.yzx + 33.33);
+    return frac((h.x + h.y)*h.z);
+}
+float stars(float2 pos, float cell, float strength)
+{
+    float2 g = floor(pos / cell);
+    float2 local = frac(pos / cell);
+    float a = hash2(g + 118.2), b = hash2(g + 37.6);
+    float2 centre = 0.1 + 0.8 * float2(a,b);
+    float brightness = 0.34 + 0.66 * pow(0.5 + 0.5 * sin(phase + b * 113.5), 2.0);
+    return step(0.69, hash2(g)) * (brightness * pulse((local - centre) * cell, strength + a));
+}
+
+float3 sky(float2 p)
+{
+    float3 deep = float3(0.026,0.036,0.108);
+    float3 ice = float3(0.040,0.815,1.00);
+    float3 pink = float3(1.0,0.147,0.442);
+    float3 plum = float3(0.345,0.100,0.804);
+    float3 col = deep;
+    col += plum * (0.77 * pulse(p - float2(230.0,-205.0),460.0) +
+                   0.43 * pulse(p + float2(460.0,-380.0),480.0));
+    col += ice * 0.78 * pulse(p + float2(570.0,-245.0-80.0*sin(phase)),360.0);
+    col += pink * 0.97 * pulse(p - float2(580.0,145.0+120.0*cos(phase)),340.0);
+    col += float3(1.0,0.48,0.14)*0.51 * pulse(p - float2(720.0,-400.0),270.0);
+    col += float3(0.09,0.43,0.91)*0.91 * pulse(p + float2(560.0,465.0),240.0);
+    float wave = 0.0058*p.x + 0.0015*p.y;
+    float band = p.y + sin(wave+phase)*89.0 + cos(phase - wave*0.39)*180.0;
+    float haze = 0.2 + 0.75*smoothstep(180.0,760.0,abs(p.x));
+    float3 light = lerp(ice,pink,smoothstep(-260.0,320.0,p.x));
+    col += light * haze * (0.7*glow(band,105.0) + 0.44*glow(band-31.0,44.0));
+    col += float3(0.35,0.48,0.68)*haze*glow(band-25.0,8.0);
+    for (int i=0; i<9; ++i) {
+        float k = float(i);
+        float sweep = band + k*21.0-79.0 + 18.0*sin(wave+0.6*k);
+        col += light * haze * stripe(sweep,1.1) * 0.43;
+    }
+    col += stars(p,63.0,1.5) + stars(p+45.0,32.0,0.65)*0.67;
+    // A stationary horizon makes both the direction and the frame offset visible.
+    col += (0.12*glow(p.y,23.0) + 0.48*stripe(p.y,1.25)) * smoothstep(190.0,330.0,abs(p.x));
+    return col;
+}
+
+float3 dial(float2 p, float3 col)
+{
+    float d = length(p);
+    float angle = atan2(p.x,-p.y);
+    float turns = angle / 6.2831853;
+    float3 white = float3(0.945,0.991,1.0);
+    float3 aqua = float3(0.18,0.96,0.90);
+    float3 rose = float3(1.0,0.29,0.53);
+    float3 tone = lerp(aqua, rose, smoothstep(-120.0,180.0,p.x));
+    float3 navy = float3(0.027,0.048,0.136);
+    col *= 0.85 + 0.15*smoothstep(230.0,800.0,d);
+    col = lerp(col, navy, (1.0 - smoothstep(327.0,331.0,d))*0.61);
+    col += 0.75 * tone * stripe(d-330.0,1.45);
+    col += 0.31 * white * stripe(d-264.0,1.1);
+    col += 0.35 * tone * glow(d-330.0,9.0);
+    float a = abs(frac(turns*120.0+0.5)-0.5);
+    float b = abs(frac(turns*12.0+0.5)-0.5);
+    float little = (1.0 - smoothstep(0.040,0.115,a)) * stripe(d-302.0,7.0);
+    float big = (1.0 - smoothstep(0.009,0.022,b)) * stripe(d-296.0,15.0);
+    col += white * max(little*0.55,big*0.97);
+
+    // Four long cardinal ticks and an unambiguous, asymmetrical north arrow.
+    float2 q = abs(p);
+    float north = max(q.x, q.y);
+    float side = min(q.x, q.y);
+    col += tone * stripe(north-348.0,22.0) * stripe(side,2.5);
+    float2 r = turn(p,phase);
+    float marker = length(r - float2(0.0,-331.0));
+    col += aqua * (glow(marker,18.0)*0.72+stripe(marker,8.0));
+    float dot2 = length(r - float2(0.0,331.0));
+    col += rose * (glow(dot2,18.0)*0.92+stripe(dot2,8.0));
+
+    col += tone * (stripe(d-199.0,2.0) * 0.38 + glow(d-199.0,14.0)*0.11);
+    col = lerp(col, navy*0.63, (1.0-smoothstep(165.0,168.0,d))*0.62);
+    col += white * stripe(d-166.0,1.0)*0.38;
+    float sideD = abs(p.x) - (p.y + 112.0)*0.45;
+    float notch = p.y - 38.0 - 0.55*abs(p.x);
+    float arrowSDF = max(sideD, notch);
+    float arrow = 1.0 - smoothstep(-1.1,1.1,arrowSDF);
+    col += aqua*0.5*glow(arrowSDF,21.0);
+    col = lerp(col, lerp(white,aqua,smoothstep(-0.5,0.5,p.x)),arrow);
+    float chevron = p.y - 83.0 - abs(p.x)*0.54;
+    col += aqua * stripe(chevron,4.0) * (1.0 - smoothstep(44.0,47.0,abs(p.x)));
+
+    // A restrained outer scale at the same radius as the plug-in's ring.
+    float outer = d - 845.0;
+    col += tone * (0.55*glow(outer,23.0) + 0.95*stripe(outer,4.0));
+    col += white * (0.8 * stripe(outer - 8.0,1.8) + 0.52*stripe(outer+9.0,1.2));
+    float teeth = abs(frac(180.0*turns+0.5)-0.5);
+    col += white * stripe(outer+33.0,8.0) * (1.0 - smoothstep(0.016,0.065,teeth))*0.7;
+    return col;
+}
+
+float4 Signal(Vtx v) : TARGET
+{
+    float2 size = float2(1920.0,1440.0);
+    float2 p = (v.uv-0.5)*size;
+    float2 edge = 0.5*size - abs(p);
+    if (all(edge < tile)) {
+        float start = (p.x>0.0?3.0:0.0) + (p.y>0.0?6.0:0.0);
+        float3 bits = floor(code / exp2(11.0-start-float3(0.0,1.0,2.0)));
+        return float4(bits - floor(0.5*bits)*2.0, 1.0);
+    }
+    if (abs(p.y)>540.0) return float4(0.0,0.0,0.0,1.0);
+    float2 local = turn(p,code*(6.2831853/4096.0));
+    float3 color = dial(local, sky(local));
+    // Fixed indicators on the device (these must tilt in the corrected view).
+    float horizontal = stripe(p.y+501.0,2.0) * (1.0 - smoothstep(805.0,807.0,abs(p.x)));
+    float sweep = 0.5 + 0.5*sin(phase);
+    float coverage = 1.0 - smoothstep(-808.0+sweep*1610.0,-804.0+sweep*1610.0,p.x);
+    color = lerp(color,float3(0.94,1.0,1.0),horizontal*(0.24+0.66*coverage));
+    return float4(saturate(color),1.0);
+}
+
+technique Draw { pass { vertex_shader = VS(v); pixel_shader = Signal(v); } }

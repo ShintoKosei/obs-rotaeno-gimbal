@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Live Rotaeno Stream Encoding V2. All coordinates refer to top-down OBS textures.
+// This is an OBS effect, with separate techniques for analysis, blur and composition.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d history;
+uniform texture2d areas;
+uniform texture2d rotationState;
+uniform texture2d softImage;
+
+uniform float2 sourceSize;
+uniform float2 outputSize;
+uniform float4 manualRect;        // left, top, right-exclusive, bottom-exclusive
+uniform float4 tracking;          // inset in px, compact sampling, tolerance, protect
+uniform float4 stateConfig;       // have previous, hold frames, enabled, threshold
+uniform float4 frameStyle;        // zoom, corner radius, border opacity (-1 off), crop to play area
+uniform float4 backdrop;          // ring, disk, inner zoom, background enabled
+uniform float4 tint;
+uniform float2 angleControl;      // direction (+1 standard), offset in radians
+uniform float2 blurStep;
+uniform float firstBlur;
+uniform float autoRegion;
+uniform float hasHistory;
+uniform float showOriginal;
+uniform float deviceProfile;      // 0 auto, 1 tablet, 2 phone
+
+sampler_state nearSamp {
+    Filter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+sampler_state smoothSamp {
+    Filter = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct Vtx {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+Vtx Vertex(Vtx v)
+{
+    Vtx r;
+    r.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+    r.uv = v.uv;
+    return r;
+}
+
+float peak(float3 c)
+{
+    return max(c.r, max(c.g, c.b));
+}
+
+float3 atPixel(float2 pos)
+{
+    return image.Sample(nearSamp, pos / sourceSize).rgb;
+}
+
+// Search 32 scanlines in each direction. The two end rows include the
+// corner codes themselves even if the tablet has a dark playfield.
+float4 ScanEdges(Vtx v) : TARGET
+{
+    float2 cell = floor(v.uv * float2(64.0, 32.0));
+    float2 along = (cell.y - 0.5) * sourceSize / 30.0;
+    if (cell.y < 1.0) along = float2(2.5, 2.5);
+    if (cell.y > 30.0) along = sourceSize - 2.5;
+    float span = ceil(max(sourceSize.x, sourceSize.y) * 0.40 / 64.0);
+    float4 best = float4(sourceSize, sourceSize);
+    for (int k = 0; k < int(span); k++) {
+        float d = cell.x * span + float(k);
+        float2 p = float2(d + 0.5, along.y);
+        float2 q = float2(along.x, d + 0.5);
+        float4 light;
+        light.x = peak(atPixel(p));
+        light.y = peak(atPixel(q));
+        light.z = peak(atPixel(float2(sourceSize.x - p.x, p.y)));
+        light.w = peak(atPixel(float2(q.x, sourceSize.y - q.y)));
+        best = lerp(best, min(best, d), step(0.155, light));
+    }
+    return best;
+}
+
+// 64 x 32 -> 8 x 4. Min distance from each edge to a non-black pixel.
+float4 ReduceEdges(Vtx v) : TARGET
+{
+    float2 origin = floor(v.uv * float2(8.0, 4.0)) * 8.0 + 0.5;
+    float4 best = float4(32768.0, 32768.0, 32768.0, 32768.0);
+    for (int j = 0; j < 8; j++) {
+        for (int i = 0; i < 8; i++) {
+            float2 uv = (origin + float2(float(i), float(j))) / float2(64.0, 32.0);
+            best = min(best, areas.Sample(nearSamp, uv));
+        }
+    }
+    return best;
+}
+
+float3 boxRGB(float2 edge, float2 dir)
+{
+    // Pixel centres at 1.5, 2.5, 3.5 with the default inset. Use original
+    // nonlinear RGB values from OBS instead of applying a second YUV matrix.
+    float2 p = edge + dir * (tracking.x + 0.5);
+    float2 dx = float2(dir.x, 0.0);
+    float2 dy = float2(0.0, dir.y);
+    float3 s = atPixel(p) + atPixel(p + dx) + atPixel(p + dy) + atPixel(p + dx + dy);
+    if (tracking.y > 0.5) return s * 0.25;
+    s += atPixel(p + 2.0 * dx) + atPixel(p + 2.0 * dx + dy);
+    s += atPixel(p + 2.0 * dy) + atPixel(p + 2.0 * dy + dx) + atPixel(p + 2.0 * (dx + dy));
+    return s / 9.0;
+}
+
+float uncertainty(float3 c)
+{
+    return peak(min(c, 1.0 - c));
+}
+
+// The four 3-bit RGB triplets are stored from most to least significant.
+float3 readMarker(float4 rect, float cut)
+{
+    float3 tl = boxRGB(rect.xy, float2(1.0, 1.0));
+    float3 tr = boxRGB(rect.zy, float2(-1.0, 1.0));
+    float3 bl = boxRGB(rect.xw, float2(1.0, -1.0));
+    float3 br = boxRGB(rect.zw, float2(-1.0, -1.0));
+    float3 triplet = float3(4.0, 2.0, 1.0);
+    float code = dot(step(cut, tl), triplet);
+    code = 8.0 * code + dot(step(cut, tr), triplet);
+    code = 8.0 * code + dot(step(cut, bl), triplet);
+    code = 8.0 * code + dot(step(cut, br), triplet);
+    float errorMax = max(max(uncertainty(tl), uncertainty(tr)), max(uncertainty(bl), uncertainty(br)));
+    return float3(code, errorMax, max(max(peak(tl), peak(tr)), max(peak(bl), peak(br))));
+}
+
+float4 ChooseRect(Vtx v) : TARGET
+{
+    if (autoRegion < 0.5) return manualRect;
+    float4 whole = float4(0.0, 0.0, sourceSize);
+    float4 prior = whole;
+    if (hasHistory > 0.5) prior = history.Sample(nearSamp, float2(0.5, 0.5));
+    float3 nativeCode = readMarker(whole, 0.5);
+    if (nativeCode.y <= tracking.z && nativeCode.z > 0.62) return whole;
+
+    // A dark screen or a valid zero is ambiguous. Retain the last verified
+    // device bounds until we see a positive indication that they changed.
+    float4 margins = float4(sourceSize, sourceSize);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 8; i++) {
+            float2 uv = (float2(float(i), float(j)) + 0.5) / float2(8.0, 4.0);
+            margins = min(margins, areas.Sample(nearSamp, uv));
+        }
+    }
+    float2 paired = min(margins.xy, margins.zw);
+    // Moblin uses centred fit. Recover a dark opposite edge if only the
+    // marker on one end is lit. Keep genuine asymmetric edges close by.
+    float2 usePair = step(4.0, abs(margins.xy - margins.zw));
+    margins = lerp(margins, float4(paired, paired), float4(usePair, usePair));
+    float4 guess = float4(margins.xy, sourceSize - margins.zw);
+    if (any(guess.zw - guess.xy < sourceSize * 0.40)) return prior;
+    if (any(guess.zw - guess.xy < 32.0)) return prior;
+    if (all(abs(guess - prior) <= 1.0)) return prior;
+    float3 candidate = readMarker(guess, 0.5);
+    if (candidate.z < 0.62 || candidate.y > tracking.z) return prior;
+    float3 old = readMarker(prior, 0.5);
+    if (hasHistory > 0.5 && old.y <= tracking.z && old.z > 0.62) return prior;
+    return guess;
+}
+
+float wrapDistance(float a, float b)
+{
+    float d = abs(a - b);
+    return min(d, 4096.0 - d);
+}
+
+// When 4:2:0 compression contaminates a small block, a second probe one
+// pixel closer to the corner can recover the intended chroma. Keep all
+// confident bits from the original sample. A manual inset stays exact.
+float3 checkedGroup(float2 edge, float2 dir)
+{
+    float3 rgb = boxRGB(edge, dir);
+    float3 weak = step(tracking.z, min(rgb, 1.0 - rgb));
+    if (tracking.x == 1.0 && tracking.y < 0.5 && any(weak > 0.5)) {
+        float2 p = edge + dir * 0.5;
+        float3 small = (atPixel(p) + atPixel(p + float2(dir.x, 0.0)) +
+                        atPixel(p + float2(0.0, dir.y)) + atPixel(p + dir)) * 0.25;
+        rgb = lerp(rgb, small, weak * 0.40);
+    }
+    float3 weights = float3(4.0, 2.0, 1.0);
+    return float3(dot(step(stateConfig.w, rgb), weights), dot(weak, weights), weak.r + weak.g + weak.b);
+}
+
+// Reconsider only uncertain bits, never smooth a good reading. For example
+// a weak blue channel in the top left can otherwise cause a 45 degree jump.
+float2 recheck(float4 rect, float predicted, bool usePrediction)
+{
+    float3 a = checkedGroup(rect.xy, float2(1.0, 1.0));
+    float3 b = checkedGroup(rect.zy, float2(-1.0, 1.0));
+    float3 c = checkedGroup(rect.xw, float2(1.0, -1.0));
+    float3 d = checkedGroup(rect.zw, float2(-1.0, -1.0));
+    float2 bits = a.xy * 512.0 + b.xy * 64.0 + c.xy * 8.0 + d.xy;
+    if (max(max(a.z,b.z),max(c.z,d.z)) >= 3.0 || a.z+b.z+c.z+d.z > 5.0)
+        return float2(0.0, 0.0);
+    if (usePrediction) {
+        // At most five weak bits -> 31 alternatives in this one pixel.
+        // Consider combinations, since two uncertain bits can have opposite
+        // signs. Leave the least significant triplet entirely measurement-driven.
+        int mask = int(bits.y) & 4088;
+        int measured = int(bits.x);
+        float best = wrapDistance(bits.x, predicted);
+        for (int sub = mask; sub > 0; sub = (sub - 1) & mask) {
+            float alt = float(measured ^ sub);
+            float score = wrapDistance(alt, predicted) + min(20.0, 0.5 * float(sub));
+            if (score < best) {
+                bits.x = alt;
+                best = score;
+            }
+        }
+    }
+    return float2(bits.x, 1.0);
+}
+
+// One RGBA32F texel = accepted code, velocity (or suspect code), age, status.
+// Status: 1 tracking, 0 holding, -1 no reliable markers.
+float4 Track(Vtx v) : TARGET
+{
+    float4 rect = areas.Sample(nearSamp, float2(0.5, 0.5));
+    float3 marker = readMarker(rect, stateConfig.w);
+    float4 prev = history.Sample(nearSamp, float2(0.5, 0.5));
+    bool have = stateConfig.x > 0.5 && prev.w >= 0.0;
+    if (stateConfig.z < 0.5) return float4(0.0, 0.0, 0.0, 1.0);
+    if (tracking.w > 0.5) {
+        if (marker.y > tracking.z) {
+            float predicted = frac((prev.x + prev.y) / 4096.0) * 4096.0;
+            float2 revised = recheck(rect, predicted, have && prev.w > 0.5);
+            if (revised.y < 0.5) {
+                if (have && prev.z < stateConfig.y) return float4(prev.x, -1.0, prev.z + 1.0, 0.0);
+                return float4(0.0, -1.0, 0.0, -1.0);
+            }
+            marker.x = revised.x;
+        }
+        // Suppress a corrupt high bit for just one frame. A sustained turn
+        // or a seek to a new position is confirmed by the next sample.
+        if (have && wrapDistance(marker.x, prev.x) > 398.0 &&
+            (prev.w > 0.5 || prev.y < 0.0 || wrapDistance(marker.x, prev.y) > 398.0) && prev.z < stateConfig.y)
+            return float4(prev.x, marker.x, prev.z + 1.0, 0.0);
+    }
+    float change = frac((marker.x - prev.x) / 4096.0 + 0.5) * 4096.0 - 2048.0;
+    float velocity = have && prev.w > 0.5 && abs(change) < 398.0 ? lerp(prev.y, change, 0.72) : 0.0;
+    return float4(marker.x, velocity, 0.0, 1.0);
+}
+
+float3 blurPixel(float2 uv, float4 limits)
+{
+    return image.Sample(smoothSamp, clamp(uv, limits.xy, limits.zw)).rgb;
+}
+
+// 9-tap Gaussian expressed as five bilinear reads per pass.
+float4 Gaussian(Vtx v) : TARGET
+{
+    float2 pos = v.uv;
+    float2 stepUV = blurStep;
+    float4 limits = float4(0.0, 0.0, 1.0, 1.0);
+    if (firstBlur > 0.5) {
+        float4 rect = areas.Sample(nearSamp, float2(0.5, 0.5));
+        pos = lerp(rect.xy, rect.zw, pos) / sourceSize;
+        stepUV *= (rect.zw - rect.xy) / sourceSize;
+        limits = float4((rect.xy + 0.5) / sourceSize, (rect.zw - 0.5) / sourceSize);
+    }
+    float2 a = stepUV * 1.4073333;
+    float2 b = stepUV * 3.2942149;
+    float3 sum = blurPixel(pos, limits) * 0.2041636887;
+    sum += (blurPixel(pos - a, limits) + blurPixel(pos + a, limits)) * 0.3040053597;
+    sum += (blurPixel(pos - b, limits) + blurPixel(pos + b, limits)) * 0.0939127959;
+    return float4(sum, 1.0);
+}
+
+float2 fitUV(float2 uv)
+{
+    float ratio = min(outputSize.x / sourceSize.x, outputSize.y / sourceSize.y);
+    return (uv - 0.5) * outputSize / (sourceSize * ratio) + 0.5;
+}
+
+float4 Original(Vtx v) : TARGET
+{
+    float2 uv = fitUV(v.uv);
+    float4 texel = image.Sample(smoothSamp, uv);
+    return any(abs(uv - 0.5) > 0.5) ? float4(0.0, 0.0, 0.0, 0.0) : texel;
+}
+
+// All layers use premultiplied alpha internally and on output.
+float4 overLayer(float4 under, float3 color, float coverage)
+{
+    return under * (1.0 - coverage) + float4(color * coverage, coverage);
+}
+
+float roundedDistance(float2 p, float2 halfSize, float r)
+{
+    float2 d = abs(p) - halfSize + r;
+    return length(max(d, 0.0)) + min(0.0, max(d.x, d.y)) - r;
+}
+
+float4 Composite(Vtx v) : TARGET
+{
+    float4 signal = rotationState.Sample(nearSamp, float2(0.5, 0.5));
+    if (showOriginal > 0.5 && signal.w < 0.0) return Original(v);
+    float4 rect = areas.Sample(nearSamp, float2(0.5, 0.5));
+    float2 device = rect.zw - rect.xy;
+    bool tablet = deviceProfile == 1.0 || (deviceProfile == 0.0 && device.x <= 1.64 * device.y);
+    float visibleH = tablet && frameStyle.w > 0.5 ? min(device.y, device.x / 1.7763157895) : device.y;
+    float2 visible = float2(device.x, visibleH);
+    float scale = min(outputSize.x, outputSize.y) * frameStyle.x / length(visible);
+    float2 p = (v.uv - 0.5) * outputSize;
+    float a = signal.x * (6.28318530718 / 4096.0) * angleControl.x + angleControl.y;
+    float c = cos(a);
+    float s = sin(a);
+    // Inverse mapping, y points down. Positive encoded angles undo a
+    // clockwise rotation in the captured pixels.
+    float2 src = float2(c * p.x - s * p.y, s * p.x + c * p.y);
+
+    float dist = length(p);
+    float aa = max(fwidth(dist), 0.5);
+    float radius = 0.782 * visibleH * scale;
+    float disk = 1.0 - smoothstep(radius * 1.05 - aa, radius * 1.05, dist);
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
+    if (backdrop.w > 0.5) {
+        // Sample the live background in canvas coordinates. Only the foreground uses the decoded angle.
+        float2 delta = p * (visibleH / length(outputSize)) / device;
+        float3 outer = softImage.Sample(smoothSamp, 0.5 + delta).rgb;
+        float3 inner = softImage.Sample(smoothSamp, 0.5 + delta / backdrop.z).rgb;
+        result = float4(lerp(lerp(outer, tint.rgb, tint.a), inner, disk), 1.0);
+    }
+    result = overLayer(result, float3(0.0, 0.0, 0.0), disk * backdrop.y);
+    float halfStroke = visibleH * scale * 0.00775;
+    float ring = 1.0 - smoothstep(halfStroke - aa, halfStroke, abs(dist - radius));
+    result = overLayer(result, float3(1.0, 1.0, 1.0), ring * backdrop.x);
+
+    float2 local = src / scale;
+    float2 uv = (0.5 * (rect.xy + rect.zw) + local) / sourceSize;
+    float4 video = image.Sample(smoothSamp, uv);
+    bool hasBorder = frameStyle.z >= 0.0;
+    float roundPx = hasBorder ? min(frameStyle.y, min(visible.x, visible.y) * 0.5) : 0.0;
+    float sd = roundedDistance(local, 0.5 * visible, roundPx);
+    float soft = max(fwidth(sd), 0.0001);
+    float clipMask = 1.0 - smoothstep(-soft, soft, sd);
+    float stroke = hasBorder ? smoothstep(-soft, soft, sd + device.x * 0.005) : 0.0;
+    float borderA = saturate(frameStyle.z);
+    float4 ink = float4(borderA, borderA, borderA, borderA);
+    float4 top = lerp(video, ink, stroke) * clipMask;
+    return top + result * (1.0 - top.a);
+}
+
+float4 Inspect(Vtx v) : TARGET
+{
+    float4 rect = areas.Sample(nearSamp, float2(0.5, 0.5));
+    float4 signal = rotationState.Sample(nearSamp, float2(0.5, 0.5));
+    float2 pos = fitUV(v.uv) * sourceSize;
+    float2 dist = min(pos - rect.xy, rect.zw - pos);
+    float4 col = Original(v);
+    float3 status = signal.w > 0.5 ? float3(0.08, 1.0, 0.58) :
+                    (signal.w < -0.5 ? float3(1.0, 0.19, 0.24) : float3(1.0, 0.69, 0.12));
+    float band = min(sourceSize.x, sourceSize.y) * 0.004;
+    if (min(dist.x, dist.y) >= 0.0 && min(dist.x, dist.y) < band)
+        return float4(status, 1.0);
+    if (all(dist >= band) && all(dist < 20.0 * band)) {
+        float2 which = step(0.5 * (rect.xy + rect.zw), pos);
+        float2 edge = lerp(rect.xy, rect.zw, which);
+        float3 color = boxRGB(edge, 1.0 - which * 2.0);
+        if (max(dist.x, dist.y) >= 19.0 * band) color = status;
+        return float4(color, 1.0);
+    }
+    return col;
+}
+
+technique Scan { pass { vertex_shader = Vertex(v); pixel_shader = ScanEdges(v); } }
+technique Reduce { pass { vertex_shader = Vertex(v); pixel_shader = ReduceEdges(v); } }
+technique Locate { pass { vertex_shader = Vertex(v); pixel_shader = ChooseRect(v); } }
+technique Decode { pass { vertex_shader = Vertex(v); pixel_shader = Track(v); } }
+technique Blur { pass { vertex_shader = Vertex(v); pixel_shader = Gaussian(v); } }
+technique Draw { pass { vertex_shader = Vertex(v); pixel_shader = Composite(v); } }
+technique DebugView { pass { vertex_shader = Vertex(v); pixel_shader = Inspect(v); } }
+technique CopyFit { pass { vertex_shader = Vertex(v); pixel_shader = Original(v); } }
